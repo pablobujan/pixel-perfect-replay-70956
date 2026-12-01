@@ -249,9 +249,13 @@ const APP_TITLE = "Modo Anxo Carro · CD Lugo";
 const AWAY_TITLE = "¡Vuelve al Modo Anxo Carro!";
 
 // Chromium consulta el bloqueo de pantalla en sondeos de ~15 s: un apagado muy
-// corto puede pasar desapercibido. Los ratos fuera por debajo de este umbral se
-// perdonan, para que encender y apagar la pantalla un instante no reste nada.
+// corto puede pasar desapercibido. Un `hidden` sin pérdida de foco por debajo
+// de este umbral se perdona, para que encender y apagar la pantalla un instante
+// no reste nada.
 const SHORT_AWAY_MS = 20_000;
+// Cambiar de app o de ventana sí debe pausar ya. Este margen solo evita contar
+// como ausencia un parpadeo de foco (un diálogo del sistema, por ejemplo).
+const APP_SWITCH_GRACE_MS = 1_200;
 // Una pantalla apagada desde la app se detecta casi al instante. Si el bloqueo
 // llega mucho después de haberse ocultado la página, es que el socio ya se
 // había ido a otra app y luego bloqueó el móvil: ese hueco es ausencia real.
@@ -398,6 +402,9 @@ export default function Index() {
   const awayRef = useRef(false);
   const awayStartedAtRef = useRef(0);
   const presenceGraceRef = useRef(0);
+  // La ventana perdió el foco con la página visible: cambiar de app/ventana.
+  // Sirve para pausar enseguida, sin esperar al margen de un apagado de pantalla.
+  const leftAppRef = useRef(false);
   // Si la pestaña murió mientras estaba fuera, este marcador de pagehide dice
   // que el hueco cuenta como ausencia. Al volver se consume, pero el aviso de
   // bloqueo puede llegar un poco después: durante esa ventana se recuerda que
@@ -758,6 +765,8 @@ export default function Index() {
     // tramo abierto lo cerramos para que el cronómetro no se quede congelado.
     const hasOpenRange =
       awayRef.current || awayRangesRef.current.some((r) => r.end === null);
+    const leftApp = leftAppRef.current;
+    leftAppRef.current = false;
     if (!hasOpenRange) {
       if (typeof document !== "undefined") document.title = APP_TITLE;
       setResumeNotice(false);
@@ -770,9 +779,6 @@ export default function Index() {
     awayStartedAtRef.current = 0;
     setIsAway(false);
     const end = Date.now();
-    // Ausencias muy cortas: Chrome puede no llegar a ver el bloqueo (consulta
-    // el estado cada ~15 s). No penalizamos esos segundos.
-    const tooShort = startedAt > 0 && end - startedAt < SHORT_AWAY_MS;
     if (typeof document !== "undefined") document.title = APP_TITLE;
 
     // Apagar la pantalla con la web delante no es salir de la web. Solo se
@@ -783,6 +789,12 @@ export default function Index() {
       leftPageAtRef.current !== null || Date.now() < leftPageRecentUntilRef.current;
     const screenOff = !leftPage && (screenLockedRef.current || screenOffEvidenceRef.current);
     screenOffEvidenceRef.current = false;
+
+    // Cambiar de app/ventana pausa casi al instante. El margen largo (20 s)
+    // queda solo para un `hidden` sin pérdida de foco, que puede ser un
+    // apagado de pantalla que el detector no llegó a ver.
+    const graceMs = leftPage || leftApp ? APP_SWITCH_GRACE_MS : SHORT_AWAY_MS;
+    const tooShort = startedAt > 0 && end - startedAt < graceMs;
 
     if (tooShort || screenOff) {
       lastClosedAwayRef.current = null;
@@ -1007,6 +1019,7 @@ export default function Index() {
     // abrir otra pestaña, Minimizar... Cuenta como salida.
     const handleBlur = () => {
       if (document.visibilityState !== "visible") return;
+      leftAppRef.current = true;
       markAway();
     };
 
@@ -1076,6 +1089,7 @@ export default function Index() {
     persistAwayRanges([]);
     awayRef.current = false;
     awayStartedAtRef.current = 0;
+    leftAppRef.current = false;
     leftPageAtRef.current = null;
     leftPageRecentUntilRef.current = 0;
     lockedPersistRef.current = false;
