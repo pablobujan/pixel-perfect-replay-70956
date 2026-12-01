@@ -10,11 +10,11 @@ import {
   effectiveDisconnectionSeconds,
   disconnectionSeconds,
   isHalfTime,
-  isScreenOffAwayGap,
   matchElapsedSeconds,
   matchProgressPct,
   matchTiming,
   restoreAwayRanges,
+  shouldCountAwayGap,
   type MatchExtra,
 } from "@/lib/match-clock";
 
@@ -132,8 +132,7 @@ describe("match clock", () => {
 
   const awayOpts = (overrides: Partial<Parameters<typeof restoreAwayRanges>[2]> = {}) => ({
     leftPage: false,
-    aliveMs: 0,
-    aliveThresholdMs: 2_000,
+    screenLocked: false,
     shortAwayMs: 20_000,
     ...overrides,
   });
@@ -150,20 +149,30 @@ describe("match clock", () => {
     ]);
   });
 
-  it("cierra el hueco si la página siguió viva al ocultarse", () => {
-    expect(
-      restoreAwayRanges([{ start: at(1200), end: null }], at(3600), awayOpts({ aliveMs: 5_000 })),
-    ).toEqual([{ start: at(1200), end: at(3600) }]);
+  it("cierra el hueco si no hay prueba de pantalla apagada (otra app)", () => {
+    expect(restoreAwayRanges([{ start: at(1200), end: null }], at(3600), awayOpts())).toEqual([
+      { start: at(1200), end: at(3600) },
+    ]);
   });
 
-  it("descarta el hueco si se apagó la pantalla desde la web (latido cortado)", () => {
+  it("descarta el hueco si se apagó la pantalla desde la web", () => {
     expect(
       restoreAwayRanges(
         [{ start: at(600), end: at(900) }, { start: at(1200), end: null }],
         at(3600),
-        awayOpts({ aliveMs: 1_000 }),
+        awayOpts({ screenLocked: true }),
       ),
     ).toEqual([{ start: at(600), end: at(900) }]);
+  });
+
+  it("pagehide manda aunque la pantalla estuviera bloqueada", () => {
+    expect(
+      restoreAwayRanges(
+        [{ start: at(1200), end: null }],
+        at(3600),
+        awayOpts({ leftPage: true, screenLocked: true }),
+      ),
+    ).toEqual([{ start: at(1200), end: at(3600) }]);
   });
 
   it("perdona huecos muy cortos al volver", () => {
@@ -172,25 +181,11 @@ describe("match clock", () => {
     ).toEqual([]);
   });
 
-  it("descarta el hueco aunque la página tardara 15 s en congelarse al apagar", () => {
-    expect(
-      restoreAwayRanges(
-        [{ start: at(1200), end: null }],
-        at(3600),
-        awayOpts({ aliveMs: 14_000, aliveThresholdMs: 30_000 }),
-      ),
-    ).toEqual([]);
-  });
-
-  it("reconoce el apagado de pantalla sin pagehide y con latido corto", () => {
-    const opts = { leftPage: false, aliveMs: 14_000, aliveThresholdMs: 30_000 };
-
-    expect(isScreenOffAwayGap(opts)).toBe(true);
-    expect(isScreenOffAwayGap({ ...opts, aliveMs: 0 })).toBe(true);
-    // Salir de la web manda aunque la pantalla se apague después.
-    expect(isScreenOffAwayGap({ ...opts, leftPage: true })).toBe(false);
-    // Si la página siguió viva, era otra app/web: sí es ausencia.
-    expect(isScreenOffAwayGap({ ...opts, aliveMs: 30_000 })).toBe(false);
+  it("solo regala el hueco si hay prueba de bloqueo y no se salió de la web", () => {
+    expect(shouldCountAwayGap({ leftPage: false, screenLocked: false })).toBe(true);
+    expect(shouldCountAwayGap({ leftPage: false, screenLocked: true })).toBe(false);
+    expect(shouldCountAwayGap({ leftPage: true, screenLocked: true })).toBe(true);
+    expect(shouldCountAwayGap({ leftPage: true, screenLocked: false })).toBe(true);
   });
 });
 

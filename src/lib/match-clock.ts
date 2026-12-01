@@ -168,20 +168,27 @@ export function effectiveDisconnectionSeconds(
 }
 
 /**
- * Un hueco en el que la página desapareció sin `pagehide` y el latido se cortó
- * enseguida es un apagado de pantalla con la app delante, no una salida de la
- * web. En ese caso el modo fan debe seguir sumando minutos.
+ * Decide si un hueco en el que la pestaña desapareció cuenta como ausencia.
  *
- * `pagehide` manda: si el socio salió de verdad, el hueco cuenta aunque la
- * pantalla se apague después. El latido distingue los dos casos en navegadores
- * sin Idle Detection (Safari, Firefox...).
+ * El navegador avisa igual (`visibilitychange: hidden`) al apagar la pantalla
+ * y al cambiar a otra app. Por eso no se puede usar el tiempo que la página
+ * siguió latiendo: Chrome ralentiza y congela la pestaña en los dos casos, así
+ * que un latido corto no prueba nada y antes regalaba minutos de Modo Fan a
+ * quien se iba a otra app.
+ *
+ * La única prueba fiable de "pantalla apagada con la app delante" es el
+ * bloqueo de pantalla (Idle Detection). Si no hay esa prueba, el hueco cuenta
+ * como salida real: es más justo pausar que regalar minutos.
+ *
+ * `pagehide` manda siempre: si el socio salió de la web, el hueco es ausencia
+ * aunque después se bloqueara el móvil.
  */
-export function isScreenOffAwayGap(opts: {
+export function shouldCountAwayGap(opts: {
   leftPage: boolean;
-  aliveMs: number;
-  aliveThresholdMs: number;
+  screenLocked: boolean;
 }): boolean {
-  return !opts.leftPage && opts.aliveMs < opts.aliveThresholdMs;
+  if (opts.leftPage) return true;
+  return !opts.screenLocked;
 }
 
 /**
@@ -191,17 +198,15 @@ export function isScreenOffAwayGap(opts: {
  * fuera. Al volver hay que decidir si ese hueco cuenta como ausencia:
  * - `leftPage`: la página se abandonó de verdad (`pagehide`: otra web, cerrar
  *   pestaña). El hueco completo es ausencia, así que se cierra al volver.
- * - `aliveMs`: cuánto tiempo siguió viva la página desde que empezó la
- *   ausencia. Si aguantó viva (pantalla encendida, otra app delante), la
- *   salida es real. Si el latido se cortó de inmediato, fue apagado de
- *   pantalla desde la app y el tramo se descarta: apagar el móvil con la app
- *   delante sigue contando como modo fan.
+ * - `screenLocked`: la pantalla estaba bloqueada con la app delante. El
+ *   Modo Fan sigue sumando y el tramo se descarta.
+ * - Sin pruebas de bloqueo, el hueco cuenta como ausencia.
  * - Ausencias muy cortas se perdonan (evita grises por rozar el móvil).
  */
 export function restoreAwayRanges(
   ranges: AwayRange[],
   now: number,
-  opts: { leftPage: boolean; aliveMs: number; aliveThresholdMs: number; shortAwayMs: number },
+  opts: { leftPage: boolean; screenLocked: boolean; shortAwayMs: number },
 ): AwayRange[] {
   const closed: AwayRange[] = [];
   const open: AwayRange[] = [];
@@ -214,7 +219,7 @@ export function restoreAwayRanges(
 
   const start = Math.min(...open.map((r) => r.start));
   if (now - start < opts.shortAwayMs) return closed;
-  if (isScreenOffAwayGap(opts)) return closed;
+  if (!shouldCountAwayGap(opts)) return closed;
   return [...closed, { start, end: now }];
 }
 

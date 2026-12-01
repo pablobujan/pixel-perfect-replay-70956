@@ -10,7 +10,6 @@ import {
   awayProgressRanges,
   effectiveDisconnectionSeconds,
   isHalfTime,
-  isScreenOffAwayGap,
   matchElapsedSeconds,
   matchProgressPct,
   matchTiming,
@@ -194,9 +193,6 @@ type PersistedState = {
   leftPageAt?: number | null;
   // La pantalla estaba bloqueada cuando murió la pestaña: el hueco NO cuenta.
   locked?: boolean;
-  // Tiempo que la página siguió viva desde que empezó la ausencia. Distingue
-  // salir a otra app (sigue latiendo) de apagar la pantalla (se congela).
-  awayAliveMs?: number;
   // Identificador de la sesión de modo fan: es la clave con la que la hoja de
   // Google actualiza la fila del socio (una fila por sesión, no por envío).
   fanSessionId?: string | null;
@@ -228,7 +224,7 @@ const persistAwayRanges = (ranges: AwayRange[]) => {
  * el resto del estado guardado. Se hace de forma síncrona porque el navegador
  * puede congelar o descartar la pestaña justo después.
  */
-const persistSessionMeta = (patch: { leftPageAt?: number | null; locked?: boolean; awayAliveMs?: number; fanSessionId?: string | null }) => {
+const persistSessionMeta = (patch: { leftPageAt?: number | null; locked?: boolean; fanSessionId?: string | null }) => {
   if (typeof window === "undefined") return;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -256,18 +252,13 @@ const AWAY_TITLE = "¡Vuelve al Modo Anxo Carro!";
 // corto puede pasar desapercibido. Los ratos fuera por debajo de este umbral se
 // perdonan, para que encender y apagar la pantalla un instante no reste nada.
 const SHORT_AWAY_MS = 20_000;
-// Mientras está "fuera", la página late cada 2 s y guarda cuánto aguantó viva.
-// Es lo que distingue apagar la pantalla desde la app (la pestaña se congela en
-// seguida y sigue contando) de salir de la web y luego apagar (la página sigue
-// viva bastante rato y ese hueco sí es ausencia). Chromium consulta el bloqueo
-// de pantalla en sondeos de ~15 s, así que el margen tiene que ser mayor: con
-// 2 s el aviso llegaba tarde y se restaban minutos de un simple apagado.
-const AWAY_ALIVE_THRESHOLD_MS = 30_000;
-const AWAY_HEARTBEAT_MS = 2_000;
-const AWAY_HEARTBEAT_PERSIST_MS = 5_000;
+// Una pantalla apagada desde la app se detecta casi al instante. Si el bloqueo
+// llega mucho después de haberse ocultado la página, es que el socio ya se
+// había ido a otra app y luego bloqueó el móvil: ese hueco es ausencia real.
+const LOCK_FROM_APP_WINDOW_MS = 10_000;
 // Margen para cancelar la ausencia recién cerrada cuando la prueba de bloqueo
 // llega tarde (la pestaña estaba congelada y el evento se entrega al volver).
-const LOCK_CANCEL_WINDOW_MS = 8_000;
+const LOCK_CANCEL_WINDOW_MS = 15_000;
 // Cada cuánto se manda el estado del socio a la hoja de Google mientras dura
 // el modo fan. Con 30 s, como mucho se pierden los últimos 30 s si el móvil
 // muere; al salir de la app se manda además un envío inmediato (sendBeacon).
@@ -415,20 +406,17 @@ export default function Index() {
   const leftPageAtRef = useRef<number | null>(null);
   const leftPageRecentUntilRef = useRef(0);
   const lockedPersistRef = useRef(false);
-  // Latido mientras se está fuera: mide si la página siguió viva (pantalla
-  // encendida) o se congeló (pantalla apagada).
-  const awayAliveMsRef = useRef(0);
-  const lastAwayAliveMsRef = useRef(0);
-  const awayHeartbeatRef = useRef(0);
-  // Última ausencia cerrada al volver, con el latido que tenía cuando se
-  // cerró. Un aviso de bloqueo tardío solo puede borrar ESA ausencia (y solo
-  // si la página se congeló), nunca un gris legítimo anterior.
-  const lastClosedAwayRef = useRef<{ end: number; aliveMs: number } | null>(null);
+  // Última ausencia cerrada al volver. Un aviso de bloqueo tardío solo puede
+  // borrar ESA ausencia, nunca un gris legítimo anterior.
+  const lastClosedAwayRef = useRef<{ end: number } | null>(null);
   // Espejo de `awayRanges` para poder persistir en el acto desde un callback.
   const awayRangesRef = useRef<AwayRange[]>([]);
   // Detección de pantalla bloqueada (solo Chrome). Se usa para distinguir un
   // apagado de pantalla desde la app (sigue contando) de una salida real.
   const screenLockedRef = useRef(false);
+  // Prueba de bloqueo entregada justo al volver, antes de que markBack cierre
+  // el tramo. Entonces markBack lo descarta en vez de contarlo como ausencia.
+  const screenOffEvidenceRef = useRef(false);
   const lockEventsRef = useRef(0);
   // Último estado conocido del detector. Si llega un `change` y ni el usuario
   // ni la pantalla han cambiado respecto a lo guardado, es que hubo un ciclo
@@ -631,23 +619,29 @@ export default function Index() {
           // - Si la pestaña murió con la pantalla bloqueada desde la app, se
           //   descarta entero: apagar el móvil con la app delante sigue
           //   sumando minutos de grada.
+          // - Sin prueba de bloqueo, cuenta como ausencia: el navegador congela
+          //   la pestaña igual al cambiar de app, así que no se puede regalar
+          //   ese hueco.
           const leftPageAt = typeof saved.leftPageAt === "number" ? saved.leftPageAt : null;
           const wasLocked = saved.locked === true;
-          const aliveMs = typeof saved.awayAliveMs === "number" ? saved.awayAliveMs : 0;
           leftPageAtRef.current = leftPageAt;
           lockedPersistRef.current = wasLocked;
           const savedRanges = Array.isArray(saved.awayRanges) ? saved.awayRanges : [];
           const restored = restoreAwayRanges(savedRanges, Date.now(), {
             leftPage: leftPageAt !== null,
-            aliveMs,
-            aliveThresholdMs: AWAY_ALIVE_THRESHOLD_MS,
+            screenLocked: wasLocked,
             shortAwayMs: SHORT_AWAY_MS,
           });
           // Los marcadores se consumen al persistir (efecto de estado), no aquí:
           // así la hidratación es idempotente si React la ejecuta dos veces.
           leftPageAtRef.current = null;
-          awayAliveMsRef.current = 0;
-          lastAwayAliveMsRef.current = 0;
+          // La app se acaba de abrir en primer plano: cualquier bloqueo
+          // recordado es viejo y no debe descartar ausencias futuras.
+          if (typeof document === "undefined" || document.visibilityState === "visible") {
+            lockedPersistRef.current = false;
+            persistSessionMeta({ locked: false });
+          }
+          lastClosedAwayRef.current = null;
           awayRangesRef.current = restored;
           setAwayRanges(restored);
         } else {
@@ -675,7 +669,6 @@ export default function Index() {
         awayRanges,
         leftPageAt: leftPageAtRef.current,
         locked: lockedPersistRef.current,
-        awayAliveMs: awayAliveMsRef.current,
         fanSessionId: sessionIdRef.current,
       };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -693,73 +686,48 @@ export default function Index() {
     persistAwayRanges(next);
   }, []);
 
-  // Latido de la página mientras está fuera. Sirve para saber, al volver, si
-  // la pantalla estaba encendida (la página siguió ejecutándose) o apagada (se
-  // congeló). También se guarda, para el caso de que la pestaña muera.
-  const stopAwayHeartbeat = useCallback(() => {
-    if (awayHeartbeatRef.current) {
-      window.clearInterval(awayHeartbeatRef.current);
-      awayHeartbeatRef.current = 0;
-    }
-  }, []);
-
-  const startAwayHeartbeat = useCallback(() => {
-    stopAwayHeartbeat();
-    awayAliveMsRef.current = 0;
-    const startedAt = Date.now();
-    let lastPersist = startedAt;
-    persistSessionMeta({ awayAliveMs: 0 });
-    awayHeartbeatRef.current = window.setInterval(() => {
-      const nowMs = Date.now();
-      awayAliveMsRef.current = nowMs - startedAt;
-      if (nowMs - lastPersist >= AWAY_HEARTBEAT_PERSIST_MS) {
-        lastPersist = nowMs;
-        persistSessionMeta({ awayAliveMs: awayAliveMsRef.current });
-      }
-    }, AWAY_HEARTBEAT_MS);
-  }, [stopAwayHeartbeat]);
-
-  // Al desmontar no dejamos el latido corriendo.
-  useEffect(() => () => stopAwayHeartbeat(), [stopAwayHeartbeat]);
-
-
   // Al salir de la web (otra app, otra pestaña, minimizar...) el cronómetro se
   // congela. Al volver se cierra el intervalo de ausencia y el modo fan se
   // reactiva (el círculo vuelve a rojo).
   const markAway = useCallback(() => {
     if (awayRef.current) return;
-    // Ojo: no se comprueba `screenLockedRef` aquí. Ese flag puede quedarse
+    // No se comprueba `screenLockedRef` a secas: ese flag puede quedarse
     // "pegado" si el evento de bloqueo llega tarde (pestaña congelada) y
-    // entonces se ignorarían todas las salidas. El apagado de pantalla se
-    // neutraliza después con la evidencia de bloqueo y el latido de la página.
+    // entonces se ignorarían todas las salidas. Se consulta el estado actual
+    // del detector, y el apagado de pantalla se confirma después con su
+    // evento de bloqueo.
     // Margen tras entrar: los diálogos de permiso pueden quitar el foco un
     // instante y no queremos que eso cuente como salida.
     if (Date.now() < presenceGraceRef.current) return;
+    // Si el detector ya sabe que la pantalla se apagó, este aviso no es una
+    // salida: el Modo Fan sigue sumando aunque la pestaña se oculte.
+    if (idleDetectorRef.current?.screenState === "locked") {
+      screenLockedRef.current = true;
+      return;
+    }
     const startedAt = Date.now();
     awayRef.current = true;
     awayStartedAtRef.current = startedAt;
+    // Una ausencia nueva invalida cualquier prueba de bloqueo de la anterior.
+    lastClosedAwayRef.current = null;
+    screenOffEvidenceRef.current = false;
     setIsAway(true);
     applyAwayRanges((prev) =>
       prev.some((r) => r.end === null) ? prev : [...prev, { start: startedAt, end: null }],
     );
-    startAwayHeartbeat();
     // Solo cambiamos el título de la pestaña. No se manda notificación: al
     // apagar la pantalla dentro del Modo Fan la salida se cancela en cuanto se
     // confirma el bloqueo, y el aviso del service worker podía llegar tarde o
     // vibrar en el bolsillo aunque el socio no hubiera salido.
     if (typeof document !== "undefined") document.title = AWAY_TITLE;
-  }, [applyAwayRanges, startAwayHeartbeat]);
+  }, [applyAwayRanges]);
 
   // La pantalla se apagó desde la app: la ausencia que se acaba de abrir o
   // cerrar era falsa, así que la deshacemos (sin hueco gris y sin aviso). Solo
   // se toca el último tramo: un gris legítimo anterior no se borra.
   const cancelAway = useCallback(
-    (windowMs = 8000) => {
+    (windowMs = LOCK_CANCEL_WINDOW_MS) => {
       const nowMs = Date.now();
-      stopAwayHeartbeat();
-      lastAwayAliveMsRef.current = 0;
-      awayAliveMsRef.current = 0;
-      persistSessionMeta({ awayAliveMs: 0 });
       if (awayRef.current) {
         awayRef.current = false;
         awayStartedAtRef.current = 0;
@@ -771,12 +739,10 @@ export default function Index() {
         // Ausencia aún abierta: era la pantalla apagándose, se borra.
         if (last.end === null) return prev.slice(0, -1);
         // Ausencia ya cerrada: solo si es la última que se cerró al volver y
-        // la página se congeló (pantalla apagada). Un gris legítimo anterior
-        // —aunque se cerrara hace un momento— no se toca.
+        // el bloqueo llegó tarde. Un gris legítimo anterior no se toca.
         const closed = lastClosedAwayRef.current;
         if (!closed || closed.end !== last.end) return prev;
         if (nowMs - closed.end > windowMs) return prev;
-        if (closed.aliveMs >= AWAY_ALIVE_THRESHOLD_MS) return prev;
         return prev.slice(0, -1);
       });
       lastClosedAwayRef.current = null;
@@ -784,7 +750,7 @@ export default function Index() {
       setResumeNotice(false);
       void clearAwayNotification();
     },
-    [applyAwayRanges, stopAwayHeartbeat],
+    [applyAwayRanges],
   );
 
   const markBack = useCallback(() => {
@@ -793,14 +759,10 @@ export default function Index() {
     const hasOpenRange =
       awayRef.current || awayRangesRef.current.some((r) => r.end === null);
     if (!hasOpenRange) {
-      stopAwayHeartbeat();
+      if (typeof document !== "undefined") document.title = APP_TITLE;
+      setResumeNotice(false);
       return;
     }
-    stopAwayHeartbeat();
-    const aliveBeforeClose = awayAliveMsRef.current;
-    lastAwayAliveMsRef.current = aliveBeforeClose;
-    awayAliveMsRef.current = 0;
-    persistSessionMeta({ awayAliveMs: 0 });
     // Cerramos cualquier aviso que quedara de una versión anterior.
     void clearAwayNotification();
     awayRef.current = false;
@@ -811,35 +773,34 @@ export default function Index() {
     // Ausencias muy cortas: Chrome puede no llegar a ver el bloqueo (consulta
     // el estado cada ~15 s). No penalizamos esos segundos.
     const tooShort = startedAt > 0 && end - startedAt < SHORT_AWAY_MS;
-    lastClosedAwayRef.current = tooShort ? null : { end, aliveMs: aliveBeforeClose };
+    if (typeof document !== "undefined") document.title = APP_TITLE;
+
+    // Apagar la pantalla con la web delante no es salir de la web. Solo se
+    // perdona si el detector de bloqueo dio pruebas. Si solo hubo `hidden`,
+    // pudo ser cambiar de app: cuenta como ausencia (el navegador congela la
+    // pestaña igual en los dos casos, así que el tiempo de latido no sirve).
+    const leftPage =
+      leftPageAtRef.current !== null || Date.now() < leftPageRecentUntilRef.current;
+    const screenOff = !leftPage && (screenLockedRef.current || screenOffEvidenceRef.current);
+    screenOffEvidenceRef.current = false;
+
+    if (tooShort || screenOff) {
+      lastClosedAwayRef.current = null;
+      applyAwayRanges((prev) => {
+        if (!prev.some((r) => r.end === null)) return prev;
+        return prev.filter((r) => r.end !== null);
+      });
+      setResumeNotice(false);
+      return;
+    }
+
+    lastClosedAwayRef.current = { end };
     applyAwayRanges((prev) => {
-      if (tooShort) {
-        const next = prev.filter((r) => r.end !== null);
-        return next.length === prev.length ? prev : next;
-      }
       if (!prev.some((r) => r.end === null)) return prev;
       return prev.map((r) => (r.end === null ? { ...r, end } : r));
     });
-    if (typeof document !== "undefined") document.title = APP_TITLE;
-    setResumeNotice(!tooShort);
-
-    // Apagar la pantalla con la web delante no es salir de la web. Si no hubo
-    // `pagehide` y la página se congeló enseguida, borramos el tramo aunque el
-    // navegador no tenga Idle Detection (Safari, Firefox...). Antes solo lo
-    // hacía el detector de Chrome, así que en esos móviles se restaban minutos.
-    const leftPage =
-      leftPageAtRef.current !== null || Date.now() < leftPageRecentUntilRef.current;
-    if (
-      lastClosedAwayRef.current &&
-      isScreenOffAwayGap({
-        leftPage,
-        aliveMs: aliveBeforeClose,
-        aliveThresholdMs: AWAY_ALIVE_THRESHOLD_MS,
-      })
-    ) {
-      cancelAway();
-    }
-  }, [applyAwayRanges, cancelAway, stopAwayHeartbeat]);
+    setResumeNotice(true);
+  }, [applyAwayRanges]);
 
   const handleScreenStateChange = useCallback(() => {
     const detector = idleDetectorRef.current;
@@ -878,30 +839,34 @@ export default function Index() {
     // caso "salgo de la web y luego apago", que debe quedar en pausa.
     const leftPage =
       leftPageAtRef.current !== null || Date.now() < leftPageRecentUntilRef.current;
+    const openAway = awayRef.current;
+    // Solo es apagar la pantalla desde la app si el bloqueo llega casi a la vez
+    // que el aviso de que la página se ocultó. Si llega mucho después, el socio
+    // ya estaba en otra app: ese hueco es una salida real.
+    const lockFromApp =
+      openAway && Date.now() - awayStartedAtRef.current <= LOCK_FROM_APP_WINDOW_MS;
 
     if (lockedNow) {
       lockEventsRef.current += 1;
-      // Si la pantalla se apagó con la app delante, el latido se cortó al
-      // instante: la ausencia era falsa y se deshace (el modo fan sigue).
-      const openAway = awayRef.current;
-      const closed = lastClosedAwayRef.current;
-      const justClosed = closed !== null && Date.now() - closed.end <= LOCK_CANCEL_WINDOW_MS;
-      const aliveMs = openAway ? awayAliveMsRef.current : closed?.aliveMs ?? 0;
-      const frozenByLock = aliveMs < AWAY_ALIVE_THRESHOLD_MS;
-      if (frozenByLock && !leftPage && (openAway || justClosed)) cancelAway(LOCK_CANCEL_WINDOW_MS);
+      if (!leftPage && lockFromApp) cancelAway();
       return;
     }
 
     if (locked || missedLockCycle) {
-      // El bloqueo puede avisarse tarde: cuando el móvil se queda en el
-      // bolsillo, Chrome congela la pestaña y el evento "locked" no llega
-      // hasta que se enciende la pantalla. Si ya estamos delante, la ausencia
-      // terminó aquí. También se deshace si fue apagar la pantalla desde la app.
       lockEventsRef.current += 1;
-      const closed = lastClosedAwayRef.current;
-      const justClosed = closed !== null && Date.now() - closed.end <= LOCK_CANCEL_WINDOW_MS;
-      const frozenByLock = (closed?.aliveMs ?? 0) < AWAY_ALIVE_THRESHOLD_MS;
-      if (frozenByLock && !leftPage && justClosed) cancelAway(LOCK_CANCEL_WINDOW_MS);
+      if (!leftPage) {
+        if (lockFromApp) {
+          cancelAway();
+        } else if (!openAway) {
+          // Ciclo de bloqueo entregado tarde, después de volver. Si markBack
+          // aún no ha cerrado el tramo, se lo decimos; si ya lo cerró, se
+          // deshace aquí mismo.
+          const closed = lastClosedAwayRef.current;
+          const justClosed = closed !== null && Date.now() - closed.end <= LOCK_CANCEL_WINDOW_MS;
+          if (justClosed) cancelAway();
+          else if (!closed && visible) screenOffEvidenceRef.current = true;
+        }
+      }
       if (visible) markBack();
       return;
     }
@@ -1009,14 +974,6 @@ export default function Index() {
     // antes de tiempo.
     const handleReturn = () => {
       if (document.visibilityState !== "visible") return;
-      // Si la pestaña vuelve a estar delante, la pantalla está encendida:
-      // cualquier "locked" recordado es viejo y no debe bloquear las salidas
-      // futuras.
-      screenLockedRef.current = false;
-      if (lockedPersistRef.current) {
-        lockedPersistRef.current = false;
-        persistSessionMeta({ locked: false });
-      }
       // El marcador de pagehide se consume al volver (bfcache incluido), pero
       // se recuerda durante la ventana de cancelación: un aviso de bloqueo
       // tardío no debe borrar la ausencia real de "salgo y luego apago".
@@ -1025,7 +982,17 @@ export default function Index() {
         leftPageRecentUntilRef.current = Date.now() + LOCK_CANCEL_WINDOW_MS;
         persistSessionMeta({ leftPageAt: null });
       }
+      // markBack lee `screenLockedRef` como prueba de que fue apagar la
+      // pantalla: hay que cerrar el tramo ANTES de limpiar el escudo.
       markBack();
+      // Si la pestaña vuelve a estar delante, la pantalla está encendida:
+      // cualquier "locked" recordado es viejo y no debe bloquear las salidas
+      // futuras.
+      screenLockedRef.current = false;
+      if (lockedPersistRef.current) {
+        lockedPersistRef.current = false;
+        persistSessionMeta({ locked: false });
+      }
       // Si el detector se hubiera caído (permiso, monitor del navegador...),
       // se vuelve a intentar al regresar; si ya está activo no hace nada.
       void startScreenLockDetection();
@@ -1047,6 +1014,9 @@ export default function Index() {
     // abierto y se cierra a la hora de regreso: si la pestaña se recarga o se
     // destruye mientras estás fuera, el hueco no cuenta como Modo Fan activo.
     const handlePageHide = () => {
+      // Si el navegador no llegó a avisar de que la página se ocultaba, abrimos
+      // el tramo aquí: al volver, todo ese tiempo debe quedar en pausa.
+      markAway();
       leftPageAtRef.current = Date.now();
       persistSessionMeta({ leftPageAt: leftPageAtRef.current });
     };
@@ -1105,14 +1075,14 @@ export default function Index() {
     setAwayRanges([]);
     persistAwayRanges([]);
     awayRef.current = false;
+    awayStartedAtRef.current = 0;
     leftPageAtRef.current = null;
     leftPageRecentUntilRef.current = 0;
     lockedPersistRef.current = false;
-    stopAwayHeartbeat();
-    awayAliveMsRef.current = 0;
-    lastAwayAliveMsRef.current = 0;
     lastClosedAwayRef.current = null;
-    persistSessionMeta({ leftPageAt: null, locked: false, awayAliveMs: 0 });
+    screenOffEvidenceRef.current = false;
+    screenLockedRef.current = false;
+    persistSessionMeta({ leftPageAt: null, locked: false });
     presenceGraceRef.current = Date.now() + 2500;
     setIsAway(false);
     setResumeNotice(false);
@@ -1267,7 +1237,7 @@ export default function Index() {
               `joined: ${joinedAt !== null} / away: ${isAway}`,
               `vis: ${typeof document === "undefined" ? "?" : document.visibilityState}`,
               `screenLockedRef: ${screenLockedRef.current} (eventos locked: ${lockEventsRef.current})`,
-              `sesión: leftPageAt=${leftPageAtRef.current ?? "—"} / locked=${lockedPersistRef.current} / alive=${Math.round((awayRef.current ? awayAliveMsRef.current : lastAwayAliveMsRef.current) / 1000)}s`,
+              `sesión: leftPageAt=${leftPageAtRef.current ?? "—"} / locked=${lockedPersistRef.current} / pruebasBloqueo=${screenOffEvidenceRef.current ? "sí" : "no"}`,
               `detector: ${lastScreenStateRef.current ?? "?"} / ${lastUserStateRef.current ?? "?"}`,
               `ranges: ${awayRanges.map((r) => `${Math.round((r.start - (joinedAt ?? 0)) / 1000)}s→${r.end === null ? "abierto" : `${Math.round((r.end - (joinedAt ?? 0)) / 1000)}s`}`).join(", ") || "—"}`,
               `now: ${new Date().toLocaleTimeString()}`,
