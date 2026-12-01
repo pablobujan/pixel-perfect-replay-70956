@@ -346,6 +346,9 @@ function MatchEditor({
   const [rival, setRival] = useState(initial.rival);
   const [kickoff, setKickoff] = useState(toLocalInput(initial.kickoffAt));
   const [date, setDate] = useState(initial.date ?? "");
+  // Si nadie toca la etiqueta a mano, se regenera sola al cambiar la hora.
+  // Antes se quedaba con el texto viejo y parecía que el guardado no funcionaba.
+  const [labelTouched, setLabelTouched] = useState(false);
   const [home, setHome] = useState(initial.home);
   const [matchday, setMatchday] = useState(initial.matchday ? String(initial.matchday) : "");
   const [played, setPlayed] = useState(initial.played);
@@ -440,7 +443,14 @@ function MatchEditor({
             <input
               type="datetime-local"
               value={kickoff}
-              onChange={(event) => setKickoff(event.target.value)}
+              onChange={(event) => {
+                const value = event.target.value;
+                setKickoff(value);
+                if (!labelTouched) {
+                  const iso = fromLocalInput(value);
+                  if (iso) setDate(matchLabel(iso, ""));
+                }
+              }}
               className={`mt-1 ${inputClass}`}
             />
           </label>
@@ -491,7 +501,10 @@ function MatchEditor({
           Etiqueta visible (opcional)
           <input
             value={date}
-            onChange={(event) => setDate(event.target.value)}
+            onChange={(event) => {
+              setLabelTouched(true);
+              setDate(event.target.value);
+            }}
             placeholder="Se genera sola: 15 NOV · 16:30"
             className={`mt-1 ${inputClass}`}
           />
